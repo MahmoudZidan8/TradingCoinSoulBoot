@@ -3,6 +3,7 @@ using CoinSoul.Repository.DbContext;
 using CoinSoul.Trading.Core;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using static CoinSoul.Trading.Core.ExecutionLockService;
 
 namespace CoinSoul.Trading.Engine;
 
@@ -14,7 +15,6 @@ public sealed class PrecisionTradeExecutor
     private readonly ExecutionGuardService _guard;
     private readonly IAccountTradeWriter _tradeWriter;
     private readonly HybridEntryService _hybridEntry;
-    private readonly ExecutionLockService _executionLock;
     private readonly ILogger<PrecisionTradeExecutor> _logger; // ✅ NEW
     private readonly PortfolioRefreshService _portfolioRefresh; // ✅ NEW
 
@@ -25,7 +25,6 @@ public sealed class PrecisionTradeExecutor
         ExecutionGuardService guard,
         IAccountTradeWriter tradeWriter,
         HybridEntryService hybridEntry,
-        ExecutionLockService executionLock,
         ILogger<PrecisionTradeExecutor> logger, // ✅ NEW
         PortfolioRefreshService portfolioRefresh) // ✅ NEW
     {
@@ -35,7 +34,6 @@ public sealed class PrecisionTradeExecutor
         _guard = guard;
         _tradeWriter = tradeWriter;
         _hybridEntry = hybridEntry;
-        _executionLock = executionLock;
         _logger = logger;
         _portfolioRefresh = portfolioRefresh; // ✅ NEW
     }
@@ -48,21 +46,10 @@ public sealed class PrecisionTradeExecutor
         Action<string, string>? log,
         CancellationToken ct)
     {
-        // Before executing trade:
-        await using var lockLease = await _executionLock.TryAcquireEntryLockAsync(
-            symbol, 
-            TimeSpan.FromSeconds(30), 
-            "PrecisionExecutor", 
-            ct);
-
-        if (!lockLease.Acquired)
-        {
-            return new ExecuteTradeResult
-            {
-                Success = false,
-                Error = "[LOCK_BUSY] Entry lock held for " + symbol
-            };
-        }
+        // ✅ IMPORTANT
+        // Do NOT acquire a per-symbol entry lock here.
+        // The orchestrator already acquires and holds the lock for the whole tick.
+        // Double-locking causes false [LOCK_BUSY] blocks.
 
         try
         {
@@ -91,7 +78,7 @@ public sealed class PrecisionTradeExecutor
                 pos.LastError = buy.Error;
                 await _db.SaveChangesAsync(ct);
                 await LogStageEventAsync(pos.Id, symbol, "ENTRY_FAILED", buy.Error ?? "Unknown", ct);
-                
+
                 return new ExecuteTradeResult { Success = false, Error = buy.Error, PositionId = pos.Id };
             }
 
@@ -190,7 +177,7 @@ public sealed class PrecisionTradeExecutor
             else
             {
                 log?.Invoke("WARN", $"[OCO_FAIL_ALL_RETRIES] {symbol}: {ocoResult.Error}");
-                
+
                 // Fallback to separate orders
                 if (settings.PlaceSeparateTpSlIfOcoFails)
                 {
@@ -209,8 +196,7 @@ public sealed class PrecisionTradeExecutor
         }
         finally
         {
-            // ✅ ALWAYS RELEASE LOCK
-            await lockLease.DisposeAsync();
+            // No lockLease to dispose here; orchestrator manages the lock.
         }
     }
 
@@ -233,16 +219,16 @@ public sealed class PrecisionTradeExecutor
         if (pos.OcoOrderId.HasValue)
         {
             _logger.LogWarning("[OCO_IDEMPOTENCY] {Symbol} - OCO already placed: {OrderId}", symbol, pos.OcoOrderId);
-            return new OcoRetryResult 
-            { 
-                Success = true, 
+            return new OcoRetryResult
+            {
+                Success = true,
                 OrderListId = pos.OcoOrderId.Value,
-                Error = null 
+                Error = null
             };
         }
 
         var maxAttempts = Math.Max(1, settings.OcoRetryAttempts);
-        
+
         for (int attempt = 1; attempt <= maxAttempts; attempt++)
         {
             try
@@ -251,7 +237,7 @@ public sealed class PrecisionTradeExecutor
                 var normQty = QuantizationService.RoundQtyToStep(quantity, rules.StepSize);
                 var normTpPrice = QuantizationService.RoundPriceToTick(tpPrice, rules.TickSize);
                 var normStopPrice = QuantizationService.RoundPriceToTick(stopPrice, rules.TickSize);
-                
+
                 // ✅ ADAPTIVE BUFFER: Adjust stopLimit on retries
                 var bufferAdjustment = 1m - (attempt * 0.0005m); // 0.05% per attempt
                 var adjustedStopLimit = stopLimitPrice * bufferAdjustment;
@@ -279,12 +265,12 @@ public sealed class PrecisionTradeExecutor
                 var notionalCheck = QuantizationService.ValidateMinNotional(normTpPrice, normQty, rules.MinNotional);
                 if (!notionalCheck.Valid)
                 {
-                    _logger.LogWarning("[OCO_NOTIONAL_FAIL] {Symbol} attempt {Attempt}: {Reason}", 
+                    _logger.LogWarning("[OCO_NOTIONAL_FAIL] {Symbol} attempt {Attempt}: {Reason}",
                         symbol, attempt, notionalCheck.Reason);
-                    
-                    await LogTradingEventAsync("OCO_RETRY", symbol, 
+
+                    await LogTradingEventAsync("OCO_RETRY", symbol,
                         $"Attempt {attempt}/{maxAttempts}: {notionalCheck.Reason}", pos.Id, ct);
-                    
+
                     continue; // Skip to next attempt
                 }
 
@@ -297,12 +283,12 @@ public sealed class PrecisionTradeExecutor
 
                 if (!validation.Valid)
                 {
-                    _logger.LogWarning("[OCO_VALIDATION_FAIL] {Symbol} attempt {Attempt}: {Reason}", 
+                    _logger.LogWarning("[OCO_VALIDATION_FAIL] {Symbol} attempt {Attempt}: {Reason}",
                         symbol, attempt, validation.Reason);
-                    
-                    await LogTradingEventAsync("OCO_RETRY", symbol, 
+
+                    await LogTradingEventAsync("OCO_RETRY", symbol,
                         $"Attempt {attempt}/{maxAttempts}: {validation.Reason}", pos.Id, ct);
-                    
+
                     continue;
                 }
 
@@ -323,14 +309,14 @@ public sealed class PrecisionTradeExecutor
                     _logger.LogInformation("[OCO_SUCCESS] {Symbol} on attempt {Attempt}: OrderListId={OrderListId}",
                         symbol, attempt, ocoResult.OrderListId);
 
-                    await LogTradingEventAsync("OCO_OK", symbol, 
+                    await LogTradingEventAsync("OCO_OK", symbol,
                         $"Placed on attempt {attempt}: OrderListId={ocoResult.OrderListId}", pos.Id, ct);
 
-                    return new OcoRetryResult 
-                    { 
-                        Success = true, 
+                    return new OcoRetryResult
+                    {
+                        Success = true,
                         OrderListId = ocoResult.OrderListId,
-                        Error = null 
+                        Error = null
                     };
                 }
                 else
@@ -338,7 +324,7 @@ public sealed class PrecisionTradeExecutor
                     _logger.LogWarning("[OCO_RETRY] {Symbol} attempt {Attempt}/{MaxAttempts} failed: {Error}",
                         symbol, attempt, maxAttempts, ocoResult.Error);
 
-                    await LogTradingEventAsync("OCO_RETRY", symbol, 
+                    await LogTradingEventAsync("OCO_RETRY", symbol,
                         $"Attempt {attempt}/{maxAttempts} failed: {ocoResult.Error}", pos.Id, ct);
 
                     // If last attempt, don't sleep
@@ -350,19 +336,19 @@ public sealed class PrecisionTradeExecutor
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "[OCO_EXCEPTION] {Symbol} attempt {Attempt}: {Message}", 
+                _logger.LogError(ex, "[OCO_EXCEPTION] {Symbol} attempt {Attempt}: {Message}",
                     symbol, attempt, ex.Message);
 
-                await LogTradingEventAsync("OCO_RETRY", symbol, 
+                await LogTradingEventAsync("OCO_RETRY", symbol,
                     $"Attempt {attempt}/{maxAttempts} exception: {ex.Message}", pos.Id, ct);
 
                 if (attempt >= maxAttempts)
                 {
-                    return new OcoRetryResult 
-                    { 
-                        Success = false, 
+                    return new OcoRetryResult
+                    {
+                        Success = false,
                         OrderListId = null,
-                        Error = $"All {maxAttempts} attempts failed: {ex.Message}" 
+                        Error = $"All {maxAttempts} attempts failed: {ex.Message}"
                     };
                 }
             }
@@ -371,14 +357,14 @@ public sealed class PrecisionTradeExecutor
         // All attempts failed
         _logger.LogError("[OCO_FAIL] {Symbol} - all {MaxAttempts} attempts exhausted", symbol, maxAttempts);
 
-        await LogTradingEventAsync("OCO_FAIL", symbol, 
+        await LogTradingEventAsync("OCO_FAIL", symbol,
             $"All {maxAttempts} retry attempts failed", pos.Id, ct);
 
-        return new OcoRetryResult 
-        { 
-            Success = false, 
+        return new OcoRetryResult
+        {
+            Success = false,
             OrderListId = null,
-            Error = $"OCO failed after {maxAttempts} attempts" 
+            Error = $"OCO failed after {maxAttempts} attempts"
         };
     }
 
@@ -420,7 +406,7 @@ public sealed class PrecisionTradeExecutor
         pos.Stage = (int)TradeStage.OcoPlaced;
         await _db.SaveChangesAsync(ct);
 
-        await LogTradingEventAsync("OCO_FALLBACK", pos.Symbol, 
+        await LogTradingEventAsync("OCO_FALLBACK", pos.Symbol,
             "Using separate TP/SL orders after OCO failure", pos.Id, ct);
     }
 
@@ -453,7 +439,7 @@ public sealed class PrecisionTradeExecutor
         }
         catch (Exception ex)
         {
-            await LogStageEventAsync(0, symbol, "ACCOUNT_TRADE_SAVE_ERROR", 
+            await LogStageEventAsync(0, symbol, "ACCOUNT_TRADE_SAVE_ERROR",
                 $"Failed to save BUY trade: {ex.Message}", ct);
         }
     }

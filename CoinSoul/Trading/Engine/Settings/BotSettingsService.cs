@@ -32,13 +32,13 @@ public sealed class BotSettingsService
             await using var db = await _dbFactory.CreateDbContextAsync(ct);
 
             var entity = await db.BotSettings.AsNoTracking().FirstOrDefaultAsync(ct);
-            
+
             if (entity != null)
             {
                 _logger.LogInformation(
                     "[SETTINGS_LOAD] Loaded Id={Id}, AutoScalperEnabled={AutoScalperEnabled}, ExecuteTrades={ExecuteTrades}",
                     entity.Id, entity.AutoScalperEnabled, entity.ExecuteTrades);
-                
+
                 return entity;
             }
 
@@ -50,7 +50,7 @@ public sealed class BotSettingsService
             _logger.LogInformation(
                 "[SETTINGS_LOAD] Created defaults - Id={Id}, AutoScalperEnabled={AutoScalperEnabled}",
                 created.Id, created.AutoScalperEnabled);
-            
+
             return created;
         }
         catch (Exception ex)
@@ -84,20 +84,20 @@ public sealed class BotSettingsService
                 {
                     // Should rarely happen - insert new
                     _logger.LogWarning("[SETTINGS_SAVE] No existing entity found, inserting new");
-                    
+
                     // ✅ CRITICAL FIX: Ensure StrategyModeValue is 4 when AutoScalperEnabled
                     if (model.AutoScalperEnabled)
                     {
                         model.StrategyModeValue = 4; // Force to AutoScalperD
                     }
-                    
+
                     db.BotSettings.Add(model);
                     await db.SaveChangesAsync(ct);
-                    
+
                     _logger.LogInformation(
                         "[SETTINGS_SAVE] Inserted new - AutoScalperEnabled={Auto}, StrategyModeValue={Strategy}",
                         model.AutoScalperEnabled, model.StrategyModeValue);
-                    
+
                     await ApplyToRuntimeAsync(model, ct);
                     return;
                 }
@@ -121,7 +121,7 @@ public sealed class BotSettingsService
                     _logger.LogWarning(
                         "[SETTINGS_FIX] AutoScalperEnabled=true but StrategyModeValue={Value}, correcting to 4",
                         model.StrategyModeValue);
-                
+
                     model.StrategyModeValue = 4; // Force to AutoScalperD
                 }
 
@@ -158,7 +158,7 @@ public sealed class BotSettingsService
             }
             catch (DbUpdateConcurrencyException ex)
             {
-                _logger.LogWarning(ex, "[SETTINGS_SAVE] Concurrency conflict, retry {Attempt}/{Max}", 
+                _logger.LogWarning(ex, "[SETTINGS_SAVE] Concurrency conflict, retry {Attempt}/{Max}",
                     attempt, maxRetries);
 
                 if (attempt >= maxRetries)
@@ -172,7 +172,7 @@ public sealed class BotSettingsService
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "[SETTINGS_SAVE_ERROR] Failed to save BotSettings on attempt {Attempt}", 
+                _logger.LogError(ex, "[SETTINGS_SAVE_ERROR] Failed to save BotSettings on attempt {Attempt}",
                     attempt);
                 throw;
             }
@@ -210,7 +210,7 @@ public sealed class BotSettingsService
             await using var db = await _dbFactory.CreateDbContextAsync(ct);
 
             var existing = await db.BotSettings.FirstOrDefaultAsync(ct);
-            
+
             if (existing == null)
             {
                 existing = new BotSettingsEntity();
@@ -218,7 +218,7 @@ public sealed class BotSettingsService
             }
 
             var defaults = CreateDefaults();
-            
+
             // ✅ Use SetValues for full property copy
             db.Entry(existing).CurrentValues.SetValues(defaults);
 
@@ -266,13 +266,15 @@ public sealed class BotSettingsService
             MinFreeBalanceUsdt = 0m,
             MinUsdtToOpenNewPosition = 18m,
             AllowMultipleSymbols = true,
-            MaxConcurrentPositions = 3,
+            // ✅ Requested default
+            MaxConcurrentPositions = 10,
             BlockSameSymbolReentry = true,
 
             // Dynamic Sizing
             TargetUsdPerTrade = 25m,
             MinUsdPerTrade = 10m,
-            MaxOpenTrades = 3,
+            // ✅ Requested default
+            MaxOpenTrades = 10,
             PreventSameSymbolTwice = true,
             TradeHistoryTopSymbols = 100,
             MinFreeUsdtReserve = 5m,

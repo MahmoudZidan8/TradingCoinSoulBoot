@@ -16,7 +16,7 @@ public enum RiskPauseLevel
 public sealed class RiskGuardService
 {
     private readonly CoinSoulDbContext _db;
-    
+
     private static RiskPauseLevel _currentLevel = RiskPauseLevel.None;
     private static DateTime? _lastTransitionUtc;
     private static bool _baselineWarningLogged = false;
@@ -54,7 +54,20 @@ public sealed class RiskGuardService
 
         if (settings.PauseUntilUtc != null && now < settings.PauseUntilUtc.Value)
         {
-            return (false, $"Paused until {settings.PauseUntilUtc.Value:yyyy-MM-dd HH:mm} UTC");
+            // ✅ Production safety: if baseline isn't initialized, a stale pause can deadlock the bot forever.
+            // We auto-clear the pause and allow trading until EquityStartOfDayUsdt is set.
+            if (settings.EquityStartOfDayUsdt <= 0)
+            {
+                var until = settings.PauseUntilUtc.Value;
+                settings.PauseUntilUtc = null;
+                _currentLevel = RiskPauseLevel.None;
+                await _db.SaveChangesAsync(ct);
+                await LogRiskEventAsync("RISK_PAUSE_IGNORED", $"Pause cleared (baseline missing). Previous PauseUntilUtc={until:O}", ct);
+            }
+            else
+            {
+                return (false, $"Paused until {settings.PauseUntilUtc.Value:yyyy-MM-dd HH:mm} UTC");
+            }
         }
 
         if (await IsNewDayAsync(ct))
@@ -85,7 +98,7 @@ public sealed class RiskGuardService
     {
         var result = await CanTradeNowAsync(ct);
         var state = await GetRiskStateAsync(ct);
-        
+
         return new CanEnterResult
         {
             CanEnter = result.canTrade,
@@ -97,7 +110,7 @@ public sealed class RiskGuardService
     public async Task<decimal> GetDailyPnLPercentAsync(CancellationToken ct = default)
     {
         var settings = await _db.BotSettings.AsNoTracking().FirstAsync(ct);
-        
+
         if (settings.EquityStartOfDayUsdt <= 0)
             return 0m;
 
@@ -106,7 +119,7 @@ public sealed class RiskGuardService
             .FirstOrDefaultAsync(ct);
 
         var currentEquity = latestSnapshot?.TotalEquityUsdt ?? settings.EquityStartOfDayUsdt;
-        
+
         if (currentEquity <= 0)
             return 0m;
 
@@ -117,11 +130,11 @@ public sealed class RiskGuardService
     {
         var settings = await _db.BotSettings.AsNoTracking().FirstAsync(ct);
         var pnlPct = await GetDailyPnLPercentAsync(ct);
-        
+
         var latestSnapshot = await _db.EquitySnapshotEntity
             .OrderByDescending(s => s.AtUtc)
             .FirstOrDefaultAsync(ct);
-        
+
         var currentEquity = latestSnapshot?.TotalEquityUsdt ?? settings.EquityStartOfDayUsdt;
         var now = DateTime.UtcNow;
 
@@ -165,7 +178,7 @@ public sealed class RiskGuardService
         if (pnlPct <= settings.RiskGuardStopUntilMidnightPct)
         {
             var nextMidnight = DateTime.UtcNow.Date.AddDays(1);
-            
+
             if (_currentLevel != RiskPauseLevel.StopUntilMidnight)
             {
                 _currentLevel = RiskPauseLevel.StopUntilMidnight;
@@ -216,7 +229,7 @@ public sealed class RiskGuardService
     private async Task<bool> IsNewDayAsync(CancellationToken ct)
     {
         var today = DateTime.UtcNow.Date;
-        
+
         var lastSnapshot = await _db.EquitySnapshotEntity
             .OrderByDescending(s => s.AtUtc)
             .FirstOrDefaultAsync(ct);
@@ -233,13 +246,13 @@ public sealed class RiskGuardService
         var latestSnapshot = await _db.EquitySnapshotEntity
             .OrderByDescending(s => s.AtUtc)
             .FirstOrDefaultAsync(ct);
-        
+
         var currentEquity = latestSnapshot?.TotalEquityUsdt ?? 0;
-        
+
         settings.EquityStartOfDayUsdt = currentEquity;
         settings.PauseUntilUtc = null;
         settings.StopUntilUtc = null;
-        
+
         await _db.SaveChangesAsync(ct);
         await LogRiskEventAsync("RISK_RESET", $"New day - ${currentEquity:N2}", ct);
     }

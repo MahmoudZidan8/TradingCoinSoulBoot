@@ -118,7 +118,7 @@ public sealed class BotSettingsValidationService : BackgroundService
         try
         {
             await using var db = await _dbFactory.CreateDbContextAsync(ct);
-            
+
             var settings = await db.BotSettings.AsNoTracking().FirstOrDefaultAsync(ct);
 
             if (settings == null)
@@ -130,30 +130,30 @@ public sealed class BotSettingsValidationService : BackgroundService
             _logger.LogInformation("╔═══════════════════════════════════════════════════════════════╗");
             _logger.LogInformation("║            BOT SETTINGS VALIDATION REPORT                     ║");
             _logger.LogInformation("╠═══════════════════════════════════════════════════════════════╣");
-            
+
             // ✅ Validate Strategy Mode Consistency
             var expectedStrategyMode = 4; // AutoScalperD
             var modeValid = !settings.AutoScalperEnabled || settings.StrategyModeValue == expectedStrategyMode;
-            
+
             if (!modeValid)
             {
                 _logger.LogError(
-                    "║ ❌ CRITICAL: AutoScalperEnabled=true but StrategyModeValue={Value} (expected 4)", 
+                    "║ ❌ CRITICAL: AutoScalperEnabled=true but StrategyModeValue={Value} (expected 4)",
                     settings.StrategyModeValue);
                 _logger.LogError("║    FIX: Set StrategyModeValue=4 or disable AutoScalper");
             }
             else
             {
                 _logger.LogInformation(
-                    "║ ✅ Strategy Mode: {Mode} (Value={Value})", 
+                    "║ ✅ Strategy Mode: {Mode} (Value={Value})",
                     settings.AutoScalperEnabled ? "AutoScalperD" : "Other",
                     settings.StrategyModeValue);
             }
 
             // ✅ Validate Critical Flags
             _logger.LogInformation("║ AutoScalperEnabled: {Value}", settings.AutoScalperEnabled);
-            _logger.LogInformation("║ ExecuteTrades: {Value} {Mode}", 
-                settings.ExecuteTrades, 
+            _logger.LogInformation("║ ExecuteTrades: {Value} {Mode}",
+                settings.ExecuteTrades,
                 settings.ExecuteTrades ? "(LIVE)" : "(DRY RUN)");
             _logger.LogInformation("║ TradingEnabled: {Value}", settings.TradingEnabled);
             _logger.LogInformation("║ IsEnabled: {Value}", settings.IsEnabled);
@@ -177,18 +177,18 @@ public sealed class BotSettingsValidationService : BackgroundService
             // ✅ Validate Capital Settings
             if (settings.TargetUsdPerTrade <= 0)
             {
-                _logger.LogError("║ ❌ CRITICAL: TargetUsdPerTrade={Value} (must be > 0)", 
+                _logger.LogError("║ ❌ CRITICAL: TargetUsdPerTrade={Value} (must be > 0)",
                     settings.TargetUsdPerTrade);
             }
             else
             {
-                _logger.LogInformation("║ Trade Size: Target=${Target:N2}, Min=${Min:N2}", 
+                _logger.LogInformation("║ Trade Size: Target=${Target:N2}, Min=${Min:N2}",
                     settings.TargetUsdPerTrade, settings.MinUsdPerTrade);
             }
 
             _logger.LogInformation("║ Max Open Trades: {Value}", settings.MaxOpenTrades);
-            _logger.LogInformation("║ TP: {TP}% | SL: {SL}% | Net Target: ${Net:N2}", 
-                settings.TakeProfitGrossPct, 
+            _logger.LogInformation("║ TP: {TP}% | SL: {SL}% | Net Target: ${Net:N2}",
+                settings.TakeProfitGrossPct,
                 settings.StopLossGrossPct,
                 settings.NetProfitTargetUsd);
 
@@ -215,17 +215,20 @@ public sealed class BotSettingsValidationService : BackgroundService
             _logger.LogInformation("║ Can Trade: {Status}", canTrade ? "✅ YES" : "❌ NO");
             _logger.LogInformation("╚═══════════════════════════════════════════════════════════════╝");
 
+            // ✅ Production hardening: never crash the host on invalid settings.
+            // If settings are invalid, the orchestrator guards will block trading and emit deterministic logs.
             if (!modeValid || settings.TargetUsdPerTrade <= 0 || settings.MinUsdPerTrade <= 0)
             {
-                throw new InvalidOperationException(
-                    "CRITICAL CONFIGURATION ERROR - Fix BotSettings before starting bot. See validation report above.");
+                _logger.LogError(
+                    "[SETTINGS_INVALID] BotSettings invalid. Trading will be blocked by guards until fixed. modeValid={ModeValid}, TargetUsdPerTrade={Target}, MinUsdPerTrade={Min}",
+                    modeValid, settings.TargetUsdPerTrade, settings.MinUsdPerTrade);
             }
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "[VALIDATION_ERROR] Startup validation failed");
-            // Re-throw to prevent app startup with invalid config
-            throw;
+            // ✅ Non-fatal in production
+            return;
         }
     }
 

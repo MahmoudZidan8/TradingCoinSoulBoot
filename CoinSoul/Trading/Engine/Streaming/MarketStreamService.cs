@@ -21,13 +21,13 @@ public sealed class MarketStreamService : IMarketStreamService
 
     private readonly ConcurrentDictionary<string, StreamedBookTicker> _bookTickers = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, StreamedTicker24h> _tickers24h = new(StringComparer.OrdinalIgnoreCase);
-    
+
     private readonly SemaphoreSlim _subscriptionLock = new(1, 1);
     private readonly CancellationTokenSource _internalCts = new();
-    
+
     private UpdateSubscription? _allMarketTickerSubscription;
     private UpdateSubscription? _bookTickerSubscription;
-    
+
     private DateTime _startedUtc = DateTime.MinValue;
     private DateTime _lastDataReceivedUtc = DateTime.MinValue;
     private int _reconnectCount = 0;
@@ -37,8 +37,8 @@ public sealed class MarketStreamService : IMarketStreamService
     // ✅ PATCH 4: Add validation regex (same as other files)
     private static readonly Regex ValidSymbolRegex = new(@"^[A-Z0-9]{2,20}USDT$", RegexOptions.Compiled);
 
-    public bool IsHealthy => 
-        _isRunning && 
+    public bool IsHealthy =>
+        _isRunning &&
         _lastDataReceivedUtc > DateTime.MinValue &&
         (DateTime.UtcNow - _lastDataReceivedUtc).TotalSeconds < _options.StaleDataThresholdSeconds;
 
@@ -51,7 +51,7 @@ public sealed class MarketStreamService : IMarketStreamService
         _socketClient = socketClient;
         _logger = logger;
         _clock = clock;
-        
+
         _options = new MarketStreamOptions();
         configuration.GetSection("MarketStream").Bind(_options);
     }
@@ -74,7 +74,7 @@ public sealed class MarketStreamService : IMarketStreamService
         {
             // Subscribe to all market mini tickers (lightweight, all symbols)
             await SubscribeAllMarketTickersAsync(ct);
-            
+
             _logger.LogInformation("[WS] Connected successfully");
         }
         catch (Exception ex)
@@ -167,8 +167,13 @@ public sealed class MarketStreamService : IMarketStreamService
             return;
         }
 
+        var acquired = false;
         try
         {
+            // ✅ MUST acquire before releasing; releasing without waiting can throw SemaphoreFullException
+            await _subscriptionLock.WaitAsync(ct);
+            acquired = true;
+
             // Unsubscribe from previous bookTicker stream
             if (_bookTickerSubscription != null)
             {
@@ -182,7 +187,7 @@ public sealed class MarketStreamService : IMarketStreamService
                 data =>
                 {
                     _lastDataReceivedUtc = _clock.UtcNow;
-                    
+
                     var ticker = new StreamedBookTicker(
                         data.Data.Symbol,
                         data.Data.BestBidPrice,
@@ -225,13 +230,18 @@ public sealed class MarketStreamService : IMarketStreamService
 
             _logger.LogInformation("[WS_SUB] Subscribed to {Count} symbols for bookTicker", validSymbols.Length);
         }
+        catch (OperationCanceledException)
+        {
+            // normal shutdown
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "[WS_SUB] Error subscribing to symbols");
         }
         finally
         {
-            _subscriptionLock.Release();
+            if (acquired)
+                _subscriptionLock.Release();
         }
     }
 
@@ -373,7 +383,7 @@ public sealed class MarketStreamService : IMarketStreamService
         var sb = new StringBuilder(s.Length);
         foreach (var ch in s.Trim())
         {
-            if (char.IsWhiteSpace(ch) || char.IsControl(ch) || ch > 127) 
+            if (char.IsWhiteSpace(ch) || char.IsControl(ch) || ch > 127)
                 continue;
             sb.Append(char.ToUpperInvariant(ch));
         }
